@@ -11,16 +11,12 @@ async function getServiceFromConsul(serviceName) {
     if (services.length > 0) {
       const service = services[0];
       
-      // Check if ServiceAddress is "app2" (container name), use localhost instead
-      // Since container is mapped to localhost:3002
       let host, port;
       
       if (service.ServiceAddress === 'app2') {
-        // Container is mapped to host, use localhost and mapped port
         host = 'localhost';
-        port = 3002; // Your docker mapping port
+        port = 3002;
       } else {
-        // Use service address as is
         host = service.ServiceAddress || service.Address;
         port = service.ServicePort;
       }
@@ -36,83 +32,90 @@ async function getServiceFromConsul(serviceName) {
   }
 }
 
-// Create proxy middleware
-const createProxy = (target, serviceName) => {
-  return createProxyMiddleware({
-    target,
-    changeOrigin: true,
-    // No pathRewrite needed since we're setting req.url directly
-    onProxyReq: (proxyReq, req, res) => {
-      // Log requests for debugging
-      console.log(`→ Proxying ${req.method} ${req.url} to ${target}${proxyReq.path}`);
-    },
-    onProxyRes: (proxyRes, req, res) => {
-      // Log successful proxy responses
-      console.log(`← Response: ${proxyRes.statusCode} for ${req.url}`);
-    },
-    onError: (err, req, res) => {
-      console.error('Proxy error:', err.message);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Proxy error occurred', message: err.message });
-      }
-    },
-  });
-};
-
 export default async function handler(req, res) {
   try {
-    // Extract service name from URL
     const { params } = req.query;
     
     if (!params || params.length === 0) {
       return res.status(400).json({ error: 'Service name required' });
     }
     
-    const serviceName = params[0]; // First parameter is service name
-    const remainingPath = params.slice(1).join('/'); // Rest is the path
+    const serviceName = params[0];
+    const remainingPath = params.slice(1);
     
     console.log(`\n=== PROXY REQUEST ===`);
-    console.log(`Original URL: ${req.url}`);
     console.log(`Service: ${serviceName}`);
-    console.log(`Remaining Path: ${remainingPath ? '/' + remainingPath : '/'}`);
-    console.log(`Method: ${req.method}`);
+    console.log(`Path parts:`, remainingPath);
     
     // Get service URL from Consul
     const serviceUrl = await getServiceFromConsul(serviceName);
     
-    console.log(`Target: ${serviceUrl}`);
+    // Construct the target path
+    let targetPath = remainingPath.length === 0 ? '/' : '/' + remainingPath.join('/');
     
-    // Set the correct path for proxy
-    const targetPath = remainingPath ? `/${remainingPath}` : '/';
-    req.url = targetPath;
+    // Preserve query parameters
+    if (req.url.includes('?')) {
+      const queryPart = req.url.substring(req.url.indexOf('?'));
+      targetPath += queryPart;
+    }
     
-    console.log(`Final proxy path: ${targetPath}`);
+    const fullUrl = serviceUrl + targetPath;
+    console.log(`Full URL: ${fullUrl}`);
     
-    // Create and run proxy
-    const proxy = createProxy(serviceUrl, serviceName);
-    
-    return new Promise((resolve, reject) => {
-      proxy(req, res, (result) => {
-        if (result instanceof Error) {
-          console.error('Proxy promise error:', result);
-          reject(result);
-        } else {
-          resolve(result);
-        }
-      });
+    // Use axios instead of proxy middleware for better control
+    const response = await axios({
+      method: req.method,
+      url: fullUrl,
+      headers: {
+        ...req.headers,
+        host: new URL(serviceUrl).host,
+      },
+      data: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+      responseType: 'text', // Always get as text first
+      validateStatus: () => true,
     });
+    
+    let content = response.data;
+    const contentType = response.headers['content-type'] || '';
+    
+    // Transform HTML content only
+    if (contentType.includes('text/html') && typeof content === 'string') {
+      console.log('Transforming HTML...');
+      content = content
+        .replace(/src="\/_next\//g, 'src="/app2/_next/')
+        .replace(/href="\/_next\//g, 'href="/app2/_next/')
+        .replace(/"buildManifest":"\/_next\//g, '"buildManifest":"/app2/_next/')
+        .replace(/"ssgManifest":"\/_next\//g, '"ssgManifest":"/app2/_next/')
+        .replace(/"\/_next\//g, '"/app2/_next/');
+    }
+    
+    // Set response headers
+    Object.entries(response.headers).forEach(([key, value]) => {
+      if (!['content-encoding', 'transfer-encoding', 'connection', 'content-length'].includes(key.toLowerCase())) {
+        res.setHeader(key, value);
+      }
+    });
+    
+    // Set proper content length
+    if (typeof content === 'string') {
+      res.setHeader('content-length', Buffer.byteLength(content, 'utf8'));
+    }
+    
+    res.status(response.status).send(content);
+    
   } catch (error) {
-    console.error('Service discovery error:', error);
-    res.status(500).json({ 
-      error: 'Service not available',
-      message: error.message 
-    });
+    console.error('Proxy error:', error.message);
+    if (!res.headersSent) {
+      res.status(500).json({ 
+        error: 'Proxy error',
+        message: error.message 
+      });
+    }
   }
 }
 
 export const config = {
   api: {
     bodyParser: false,
-    externalResolver: true,
   },
-}
+};
